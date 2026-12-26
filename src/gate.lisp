@@ -78,7 +78,10 @@
 ;;;;
 ;;;; Threat model: a leaked one-time URL is worthless once used, and it was
 ;;;; never the cookie; a leaked unused one gives one session, so open it at
-;;;; once. The cookie is SameSite=Strict: no other site's page sends it.
+;;;; once. The cookie is SameSite=Strict: no other site's page sends it. A page on
+;;;; another port of the same host, or on a sibling subdomain, is the same site
+;;;; and does send it: put middleware-cross-origin's CROSS-ORIGIN-HANDLER behind
+;;;; the gate (#2).
 
 (in-package #:middleware-token-gate)
 
