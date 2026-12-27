@@ -75,6 +75,66 @@
       (ok (forbidden-p (call g :uri (token-gate-url "/" session)))
           "a session secret is not a bootstrap token"))))
 
+(defclass counting-gate (token-gate-handler)
+  ((replays :initform 0 :accessor replays)))
+
+(defmethod token-gate-replayed ((handler counting-gate) request)
+  (declare (ignore request))
+  (incf (replays handler)))
+
+(defun counting-gate (lifetime)
+  (make-handler '(counting-gate clack-handler) :app #'inner-app
+                                               :token-gate-token +token+ :token-gate-lifetime lifetime))
+
+(deftest lifetime
+  (ok (null (token-gate-lifetime (gate))) "none by default")
+  (ok (eql 5 (token-gate-lifetime (gate :token-gate-lifetime 5))))
+  (dolist (bad '(0 -1 "5" t))
+    (ok (signals (gate :token-gate-lifetime bad) 'type-error) (format nil "lifetime ~S" bad)))
+  (testing "in time"
+    (let ((g (counting-gate 60)))
+      (ok (= 200 (status (call g :cookie (format nil "token-gate=~A" (login g))))))))
+  (testing "too late: refused, and no replay"
+    (let ((g (counting-gate 1/20)))
+      (sleep 0.1)
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+))))
+      (ok (= 0 (replays g)))))
+  (testing "the session outlives the token; a late second use changes nothing"
+    (let* ((g (counting-gate 1/5))
+           (cookie (format nil "token-gate=~A" (login g))))
+      (sleep 0.3)
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+))))
+      (ok (= 200 (status (call g :cookie cookie))))
+      (ok (= 0 (replays g))))))
+
+(deftest replay-ends-the-session
+  (testing "whoever came first is out"
+    (let* ((g (counting-gate 60))
+           (cookie (format nil "token-gate=~A" (login g))))
+      (ok (= 200 (status (call g :cookie cookie))))
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+))) "the second gets nothing")
+      (ok (forbidden-p (call g :cookie cookie)) "the first has no session any more")
+      (ok (= 1 (replays g)))
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+))) "and it stays so")
+      (ok (= 1 (replays g)) "called once")))
+  (testing "the same browser twice is no replay"
+    (let* ((g (counting-gate 60))
+           (cookie (format nil "token-gate=~A" (login g))))
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+) :cookie cookie)))
+      (ok (= 200 (status (call g :cookie cookie))))
+      (ok (= 0 (replays g)))))
+  (testing "a wrong token is no replay"
+    (let* ((g (counting-gate 60))
+           (cookie (format nil "token-gate=~A" (login g))))
+      (ok (forbidden-p (call g :uri (token-gate-url "/" (make-string 43 :initial-element #\x)))))
+      (ok (= 200 (status (call g :cookie cookie))))))
+  (testing "without a lifetime a second use is refused and that is all"
+    (let* ((g (counting-gate nil))
+           (cookie (format nil "token-gate=~A" (login g))))
+      (ok (forbidden-p (call g :uri (token-gate-url "/" +token+))))
+      (ok (= 200 (status (call g :cookie cookie))))
+      (ok (= 0 (replays g))))))
+
 (deftest failed-exchange-beats-a-valid-cookie
   (let* ((g (gate))
          (session (login g))

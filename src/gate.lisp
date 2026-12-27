@@ -14,6 +14,11 @@
 ;;;;     default +DEFAULT-TOKEN-GATE-NAME+ ("token-gate"): a non-empty string of
 ;;;;     [A-Za-z0-9_-], else TYPE-ERROR. Cookies are not isolated by port (RFC
 ;;;;     6265 §8.5): two gates on one host need distinct names.
+;;;;   :TOKEN-GATE-LIFETIME — NIL (default: the token waits for its exchange as
+;;;;     long as the handler lives) or a positive number of seconds from
+;;;;     MAKE-INSTANCE, else TYPE-ERROR. After it the token is refused. Give one
+;;;;     when others may read the one-time URL before the browser uses it: a
+;;;;     program's arguments are in the process list. It also turns on rule 1c.
 ;;;;   Each instance makes its own SESSION secret at MAKE-INSTANCE:
 ;;;;   (SECRETS-PROTOCOL:TOKEN-URLSAFE 32), 256 bits from the stack's CSPRNG,
 ;;;;   so a missing secrets backend signals SECRETS-PROTOCOL:SECRETS-ERROR there,
@@ -41,7 +46,7 @@
 ;;;;   its value. A cookie holding the bootstrap token is not valid.
 ;;;; 1. The query has a field named NAME (exactly, raw) — the exchange:
 ;;;;    a. exactly one such field, its value is the token, the Location below
-;;;;       is safe, and this handler's bootstrap token is unused → mark it used
+;;;;       is safe, its lifetime is not over, and it is unused → mark it used
 ;;;;       (under a lock: of concurrent valid exchanges exactly one wins) and
 ;;;;       answer 303, no body, headers in this order:
 ;;;;         :location L   :set-cookie C   :cache-control "no-store"
@@ -52,6 +57,11 @@
 ;;;;       used bootstrap token, a wrong one, the session secret presented as
 ;;;;       one, the field twice, even with a valid cookie. A request that fails
 ;;;;       here does not use the bootstrap token.
+;;;;    c. with :TOKEN-GATE-LIFETIME, a request that passes (a) but for the used
+;;;;       token, and has no valid cookie, is a REPLAY: two parties hold the
+;;;;       URL, and which of them came first is unknown. The session ends: no
+;;;;       cookie is valid from then on. (TOKEN-GATE-REPLAYED handler request)
+;;;;       is called once, then rule b. As RFC 6749 4.1.2 for a code used twice.
 ;;;;    L is the path of ENV :REQUEST-URI (all before "?") and, when other
 ;;;;    fields remain, "?" and those fields raw, in order, joined by "&". The
 ;;;;    path must start with "/", not with "//" or "/\", and hold no space and
@@ -76,9 +86,16 @@
 ;;;;   (403 (:content-type "text/plain; charset=utf-8") ("Forbidden")). It never
 ;;;;   echoes a value the request sent.
 ;;;;
+;;;; TOKEN-GATE-REPLAYED handler request → ignored. Default: nothing. For what the
+;;;;   gate cannot reach: an answer that is still being streamed. The session is
+;;;;   over when it runs; a condition it signals propagates, the gate stays shut.
+;;;;
 ;;;; Threat model: a leaked one-time URL is worthless once used, and it was
 ;;;; never the cookie; a leaked unused one gives one session, so open it at
-;;;; once. The cookie is SameSite=Strict: no other site's page sends it. A page on
+;;;; once. With a lifetime, a thief who is faster than the browser loses the
+;;;; session when the browser arrives, and the person sees the refusal; a thief
+;;;; who is slower ends the session and gets nothing. Until the browser arrives
+;;;; the faster thief has it. The cookie is SameSite=Strict: no other site's page sends it. A page on
 ;;;; another port of the same host, or on a sibling subdomain, is the same site
 ;;;; and does send it: put middleware-cross-origin's CROSS-ORIGIN-HANDLER behind
 ;;;; the gate (#2).
@@ -116,20 +133,25 @@ characters of [A-Za-z0-9_-]."
                       :reader token-gate-token)
    (%token-gate-name :initarg :token-gate-name :initform +default-token-gate-name+
                      :reader token-gate-name)
+   (%token-gate-lifetime :initarg :token-gate-lifetime :initform nil
+                         :reader token-gate-lifetime)
+   (%token-gate-made :initform (get-internal-real-time) :reader %token-gate-made)
    (%token-gate-session :initform nil :reader %token-gate-session)
-   (%token-gate-used :initform nil :accessor %token-gate-used)
+   ;; NIL, :USED, or :ENDED (the token was replayed), under the lock.
+   (%token-gate-state :initform nil :accessor %token-gate-state)
    (%token-gate-lock :initform (bt:make-lock "middleware-token-gate")
                      :reader %token-gate-lock))
   (:documentation "Token gate mixin for Clack requests (file header)."))
 
 (defmethod initialize-instance :after ((handler token-gate-handler) &key)
   (with-slots ((token %token-gate-token) (name %token-gate-name)
-               (session %token-gate-session))
+               (lifetime %token-gate-lifetime) (session %token-gate-session))
       handler
     ;; The datum of the TYPE-ERROR is what the caller passed: a SECRET prints redacted.
     (check-type token (satisfies %token-string-p)
                 "a string or SECRET of 32 to 512 characters of [A-Za-z0-9_-]")
     (check-type name (satisfies %token-name-p) "a non-empty string of [A-Za-z0-9_-]")
+    (check-type lifetime (or null (real (0))) "NIL or a positive number of seconds")
     (setf token (http-protocol:make-secret token)
           session (http-protocol:make-secret (secrets-protocol:token-urlsafe 32)))))
 
@@ -195,9 +217,11 @@ characters of [A-Za-z0-9_-]."
 (defun %valid-cookie-p (handler env)
   (let ((name (token-gate-name handler))
         (session (http-protocol:reveal (%token-gate-session handler))))
-    (loop for (field . value) in (%raw-fields (%header env "cookie") #\;)
-            thereis (and (string= name (string-trim '(#\Space #\Tab) field))
-                         (%token= value session)))))
+    (and (not (eq :ended (bt:with-lock-held ((%token-gate-lock handler))
+                           (%token-gate-state handler))))
+         (loop for (field . value) in (%raw-fields (%header env "cookie") #\;)
+                 thereis (and (string= name (string-trim '(#\Space #\Tab) field))
+                              (%token= value session))))))
 
 (defun %session-cookie (handler env)
   (let ((scheme (getf env :url-scheme)))
@@ -205,12 +229,23 @@ characters of [A-Za-z0-9_-]."
             (token-gate-name handler) (http-protocol:reveal (%token-gate-session handler))
             (and scheme (typep scheme '(or string symbol)) (string-equal scheme "https")))))
 
-(defun %use-bootstrap (handler)
-  "Mark the bootstrap token used, under the lock. → T for the one call that did."
-  (bt:with-lock-held ((%token-gate-lock handler))
-    (if (%token-gate-used handler)
-        nil
-        (setf (%token-gate-used handler) t))))
+(defun %use-bootstrap (handler env)
+  "Use the bootstrap token, under the lock. → :FIRST for the one call that did,
+:REPLAY for the one call that ended the session (file header, rule 1c), else NIL."
+  (let ((holder (%valid-cookie-p handler env)))
+    (bt:with-lock-held ((%token-gate-lock handler))
+      (case (%token-gate-state handler)
+        ((nil) (setf (%token-gate-state handler) :used) :first)
+        (:used (when (and (token-gate-lifetime handler) (not holder))
+                 (setf (%token-gate-state handler) :ended)
+                 :replay))))))
+
+(defun %token-live-p (handler)
+  "True until the bootstrap token's lifetime is over."
+  (let ((lifetime (token-gate-lifetime handler)))
+    (or (null lifetime)
+        (< (- (get-internal-real-time) (%token-gate-made handler))
+           (* lifetime internal-time-units-per-second)))))
 
 ;;; The policy
 
@@ -220,7 +255,7 @@ characters of [A-Za-z0-9_-]."
   ;; 1. The exchange outranks the cookie: a failed one is refused, whatever
   ;; the cookie. A passing one is permitted on the bootstrap's last use.
   (forbid :id "bad-exchange" :when (and (exchange) (not (exchange-valid)))
-          :feedback "the exchange needs one token field with the token and a safe Location")
+          :feedback "the exchange needs one token field with the token, in its lifetime, and a safe Location")
   (permit :id "exchange" :when (exchange-valid) :obligation (:use-bootstrap))
   ;; 2. Otherwise the session cookie.
   (permit :id "session-cookie" :when (and (not (exchange)) (valid-cookie))))
@@ -245,6 +280,7 @@ exchange's Location or NIL (file header). Uses nothing up."
                            ((and (= count 1)
                                  (%token= (cdr (assoc name fields :test #'string=))
                                           (http-protocol:reveal (token-gate-token handler)))
+                                 (%token-live-p handler)
                                  location)
                             (list '(exchange) '(exchange-valid)))
                            (t (list '(exchange)))))
@@ -259,6 +295,12 @@ exchange's Location or NIL (file header). Uses nothing up."
 (defgeneric token-gate-forbidden (handler request decision)
   (:documentation "The gate's refusal of REQUEST (file header)."))
 
+(defgeneric token-gate-replayed (handler request)
+  (:documentation "Called once, after a replayed token ended the session (file header, rule 1c).")
+  (:method ((handler token-gate-handler) request)
+    (declare (ignore request))
+    nil))
+
 (defmethod token-gate-forbidden ((handler token-gate-handler) request decision)
   (declare (ignore request decision))
   (list 403 (list :content-type "text/plain; charset=utf-8") (list "Forbidden")))
@@ -269,13 +311,18 @@ exchange's Location or NIL (file header). Uses nothing up."
            (token-gate-forbidden handler request decision))
           ((null (stack-policy:decision-obligations decision)) nil)
           ;; The exchange: only one that passed everything else uses the token.
-          ((%use-bootstrap handler)
-           (list 303
-                 (list :location location
-                       :set-cookie (%session-cookie handler (clack-request-env request))
-                       :cache-control "no-store")
-                 '()))
-          (t (token-gate-forbidden handler request decision)))))
+          (t
+           (ecase (%use-bootstrap handler (clack-request-env request))
+             (:first
+              (list 303
+                    (list :location location
+                          :set-cookie (%session-cookie handler (clack-request-env request))
+                          :cache-control "no-store")
+                    '()))
+             (:replay
+              (token-gate-replayed handler request)
+              (token-gate-forbidden handler request decision))
+             ((nil) (token-gate-forbidden handler request decision)))))))
 
 (defmethod handle :around ((handler token-gate-handler) request)
   "The gate's answer, else the inner layers (file header)."
