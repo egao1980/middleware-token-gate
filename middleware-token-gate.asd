@@ -1,5 +1,5 @@
 (defsystem "middleware-token-gate"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "middleware-protocol mixin TOKEN-GATE-HANDLER: a one-time bootstrap token exchanged for an HttpOnly session cookie, decided on policy-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"

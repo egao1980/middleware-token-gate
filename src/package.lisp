@@ -13,4 +13,6 @@ requests, on policy-protocol (file header of gate.lisp).")
            #:token-gate-decision
            ;; extension points
            #:token-gate-answer
-           #:token-gate-forbidden))
+           #:token-gate-forbidden
+           #:token-gate-lifetime
+           #:token-gate-replayed))
