@@ -60,7 +60,9 @@
           "among others, names trimmed")
       (ok (= 200 (status (with-cookie (concatenate 'string "token-gate=x; token-gate=" session)))))
       (dolist (bad (list "" (subseq session 0 42) (concatenate 'string session "x")
-                         (string-upcase session)))
+                         (string-upcase session)
+                         ;; has no UTF-8 form
+                         (concatenate 'string (string (code-char #xD800)) (subseq session 1))))
         (ok (forbidden-p (with-cookie (concatenate 'string "token-gate=" bad)))))
       (ok (forbidden-p (with-cookie (concatenate 'string "token-gates=" session))) "another name"))
     (ok (= 3 *inner-calls*))))

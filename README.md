@@ -44,6 +44,7 @@ cl-repo test --system middleware-token-gate
 
 ## Changes
 
+- 0.2.1: tokens go to `secrets-protocol:constant-time-equal` as strings (#5). No API change.
 - 0.2.0: `:token-gate-lifetime`, `token-gate-replayed`. Without a lifetime nothing changes.
 - 0.1.0: first release, the gate of rpc-backend-htmx 0.6.1 as a mixin, same rules.
 
