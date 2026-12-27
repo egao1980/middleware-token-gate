@@ -173,16 +173,11 @@ characters of [A-Za-z0-9_-]."
 
 ;;; Reading the request
 
-(defun %utf8-octets (string)
-  (coerce (stack-encoding:encode-to-octets string :encoding :utf-8)
-          '(simple-array (unsigned-byte 8) (*))))
-
 (defun %token= (presented secret)
   "True when the string PRESENTED is SECRET (a string), compared in constant time."
   (and (stringp presented)
        (stringp secret)
-       (handler-case (secrets-protocol:constant-time-equal (%utf8-octets presented)
-                                                           (%utf8-octets secret))
+       (handler-case (secrets-protocol:constant-time-equal presented secret)
          ;; Translate only: a value that does not encode is not the secret.
          (stack-encoding:encoding-error () nil))))
 

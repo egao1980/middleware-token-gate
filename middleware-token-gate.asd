@@ -1,5 +1,5 @@
 (defsystem "middleware-token-gate"
-  :version "0.2.0"
+  :version "0.2.1"
   :description "middleware-protocol mixin TOKEN-GATE-HANDLER: a one-time bootstrap token exchanged for an HttpOnly session cookie, decided on policy-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -8,7 +8,7 @@
                (:version "policy-protocol" "0.4.1")
                (:version "logic-protocol" "0.5.0")
                (:version "logic-backend-datalog" "0.5.0")
-               (:version "secrets-protocol" "0.1.3")
+               (:version "secrets-protocol" "0.5.0")
                (:version "http-protocol" "0.4.1")
                (:version "encoding-protocol" "0.3.0")
                "quri"
